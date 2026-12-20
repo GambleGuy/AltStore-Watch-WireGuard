@@ -645,9 +645,47 @@ private extension AuthenticationOperation
         }
     }
     
+    /// Registers the Apple Watches paired with this iPhone (found via companion_proxy) as watchOS devices.
+    /// Best effort: never fails sign-in, the result is only logged.
+    func registerPairedWatches(team: ALTTeam, session: ALTAppleAPISession) async
+    {
+        var lines: [String] = []
+        do
+        {
+            let udids = try await AppManager.shared.makeOnDeviceClient().pairedWatchUDIDs()
+            if udids.isEmpty { lines.append("No paired Apple Watch found.") }
+
+            for udid in udids
+            {
+                do
+                {
+                    _ = try await ALTAppleAPI.shared.registerDevice(name: "Apple Watch", identifier: udid, type: .applewatch, team: team, session: session)
+                    lines.append("\(udid): registered")
+                }
+                catch ALTAppleAPIError.deviceAlreadyRegistered
+                {
+                    lines.append("\(udid): already registered")
+                }
+                catch
+                {
+                    lines.append("\(udid): failed: \(error)")
+                }
+            }
+        }
+        catch
+        {
+            lines.append("Looking for a paired Apple Watch failed: \(error)")
+        }
+
+        let summary = lines.joined(separator: "\n")
+        Logger.sideload.notice("Watch registration: \(summary, privacy: .public)")
+    }
+
     func registerCurrentDevice(for team: ALTTeam, session: ALTAppleAPISession, completionHandler: @escaping (Result<ALTDevice, Error>) -> Void)
     {
         Task<Void, Never> { @MainActor in
+            await self.registerPairedWatches(team: team, session: session)
+
             do
             {
                 let devices = try await ALTAppleAPI.shared.fetchDevices(for: team, types: [.iphone, .ipad], session: session)

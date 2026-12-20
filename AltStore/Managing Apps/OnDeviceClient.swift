@@ -8,6 +8,7 @@
 
 import Foundation
 import Network
+import Security
 import IDevice
 import AltStoreCore
 import AltSign
@@ -166,6 +167,31 @@ final class OnDeviceClient: Sendable
         }
     }
     
+    /// UDIDs of the Apple Watches paired with this device, read from companion_proxy over the same tunnel.
+    func pairedWatchUDIDs() async throws -> [String]
+    {
+        try await self.perform(withService: .companionProxy) { client in
+            var udids: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+            var count: UInt = 0
+
+            if let error = companion_proxy_get_device_registry(client, &udids, &count)
+            {
+                throw OnDeviceError.serviceFailed(ffiError: error)
+            }
+            guard let udids else { return [] }
+
+            var result: [String] = []
+            for index in 0 ..< Int(count)
+            {
+                guard let pointer = udids[index] else { continue }
+                result.append(String(cString: pointer))
+                idevice_string_free(pointer)
+            }
+            idevice_outer_slice_free(udids, count)
+            return result
+        }
+    }
+
     // Returns false when the VPN tunnel is down, the network is unavailable, or the device isn't responding.
     // Can block while waiting for a response, so it's async to keep callers off the main thread.
     @concurrent
@@ -224,6 +250,7 @@ private extension OnDeviceClient
         case afc                // moves files
         case installationProxy  // installs/removes apps
         case misagent           // manages provisioning profiles
+        case companionProxy     // talks to paired Apple Watches
     }
     
     // Runs a device session on the shared background queue, suspending until it finishes. Sessions always run to completion.
@@ -285,6 +312,55 @@ private extension OnDeviceClient
             adapter_free(adapter)
         }
         
+        return try self._connect(service: service, adapter: adapter, handshake: handshake, body)
+    }
+
+    /// Runs `body` with a fresh tunnel (adapter + RSD handshake) on the shared queue.
+    /// Used for the Watch install, which needs the adapter itself rather than a single service client.
+    /// Note: duplicates steps 1 and 2 of `_perform(withService:)`; the two could share one helper.
+    func performWithTunnel<T>(_ body: @escaping (OpaquePointer, OpaquePointer) throws -> T) async throws -> T
+    {
+        guard await Self.isReachable() else { throw OperationError.vpnNotConnected() }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            Self.queue.async {
+                let result = Result { try self._withTunnel(body) }
+                continuation.resume(with: result)
+            }
+        }
+    }
+
+    func _withTunnel<T>(_ body: (OpaquePointer, OpaquePointer) throws -> T) throws -> T
+    {
+        var pairingFile: OpaquePointer?
+        let parseError = self.pairingFileData.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+            let bytes = buffer.bindMemory(to: UInt8.self)
+            return rp_pairing_file_from_bytes(bytes.baseAddress, UInt(bytes.count), &pairingFile)
+        }
+        if let parseError { throw OnDeviceError.invalidPairingFile(ffiError: parseError) }
+        defer { rp_pairing_file_free(pairingFile) }
+
+        var address = Self.tunnelAddress
+        let addressSize = idevice_socklen_t(MemoryLayout<sockaddr_in>.size)
+        var adapter: OpaquePointer?
+        var handshake: OpaquePointer?
+        let connectError = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { address in
+                tunnel_create_rppairing(address, addressSize, Self.tunnelHost, pairingFile, nil, nil, &adapter, &handshake)
+            }
+        }
+        if let connectError { throw OnDeviceError.connectionFailed(ffiError: connectError) }
+        defer
+        {
+            rsd_handshake_free(handshake)
+            adapter_free(adapter)
+        }
+        guard let adapter, let handshake else { throw OperationError.unknown() }
+        return try body(adapter, handshake)
+    }
+
+    private func _connect<T>(service: Service, adapter: OpaquePointer?, handshake: OpaquePointer?, _ body: (OpaquePointer) throws -> T) throws -> T
+    {
         // 3. Connect the requested service, run the work, then free everything.
         var client: OpaquePointer?
         
@@ -294,6 +370,7 @@ private extension OnDeviceClient
         case .afc: serviceError = afc_client_connect_rsd(adapter, handshake, &client)
         case .installationProxy: serviceError = installation_proxy_connect_rsd(adapter, handshake, &client)
         case .misagent: serviceError = misagent_connect_rsd(adapter, handshake, &client)
+        case .companionProxy: serviceError = companion_proxy_connect_rsd(adapter, handshake, &client)
         }
         if let serviceError
         {
@@ -309,6 +386,7 @@ private extension OnDeviceClient
             case .afc: afc_client_free(client)
             case .installationProxy: installation_proxy_client_free(client)
             case .misagent: misagent_client_free(client)
+            case .companionProxy: companion_proxy_client_free(client)
             }
         }
         
@@ -402,5 +480,180 @@ struct OnDeviceError: ALTLocalizedError
         case .connectionFailed: return String(localized: "Make sure Wi-Fi and LocalDevVPN are both connected, then try again.")
         case .serviceFailed: return String(localized: "Try again. If the problem continues, try restarting your device.")
         }
+    }
+}
+
+// MARK: - Apple Watch install
+
+/// Transfers the watch app of a freshly installed app to the paired Apple Watch, through the iPhone's
+/// companion_proxy over the existing RSD tunnel. The Rust side (`fairway_watch_*`) is a port of
+/// `WatchInstall.rs` from the Fairway project (https://github.com/9andmoai/Fairway, AGPL-3.0).
+/// The Watch pairing record is kept in the keychain, so the Watch asks "Trust this computer?" only once.
+enum WatchInstaller
+{
+    private static let keychainService = (Bundle.main.bundleIdentifier ?? "AltStore") + ".WatchPairing.v1"
+
+    /// Installs every Watch/*.app of the resigned app on the paired Watch. Never throws: the iPhone app is already
+    /// installed at this point, so a failed Watch transfer is only logged.
+    static func installEmbeddedWatchApps(of resignedApp: ALTApplication, ipaURL: URL, client: OnDeviceClient) async
+    {
+        func findWatchApps(in appURL: URL) -> [URL]
+        {
+            let watchFolder = appURL.appendingPathComponent("Watch")
+            return ((try? FileManager.default.contentsOfDirectory(at: watchFolder, includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension == "app" }
+        }
+
+        // The resigned app folder is often already cleaned up here. In that case take the watch app from the signed IPA.
+        var watchApps = findWatchApps(in: resignedApp.fileURL)
+        let unzipDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("WatchInstall-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: unzipDirectory) }
+        if watchApps.isEmpty
+        {
+            try? FileManager.default.createDirectory(at: unzipDirectory, withIntermediateDirectories: true)
+            if let unzipped = try? FileManager.default.unzipAppBundle(at: ipaURL, toDirectory: unzipDirectory)
+            {
+                watchApps = findWatchApps(in: unzipped)
+            }
+        }
+        guard !watchApps.isEmpty else { return }
+
+        var lines: [String] = ["\(resignedApp.name):"]
+        do
+        {
+            guard let watchUDID = try await client.pairedWatchUDIDs().first?.lowercased() else {
+                throw self.error("No paired Apple Watch found.")
+            }
+
+            for appURL in watchApps
+            {
+                // The first attempt often fails with WI_INSTALL (Watch not ready yet) and the second one works,
+                // so try up to three times. Pair again only if the Watch rejected the saved pairing.
+                var lastError: Error?
+                for attempt in 1...3
+                {
+                    do
+                    {
+                        if self.savedPairing(watchUDID: watchUDID) == nil || (lastError.map { "\($0)".contains("WI_SESSION") || "\($0)".contains("WI_PAIR") } ?? false)
+                        {
+                            try await self.preparePairing(watchUDID: watchUDID, client: client)
+                        }
+                        try await self.install(appURL: appURL, watchUDID: watchUDID, client: client)
+                        lines.append("\(appURL.lastPathComponent): installed on Watch (attempt \(attempt))")
+                        lastError = nil
+                        break
+                    }
+                    catch
+                    {
+                        lastError = error
+                        lines.append("Attempt \(attempt): \(error.localizedDescription)")
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    }
+                }
+                if lastError != nil { lines.append("\(appURL.lastPathComponent): NOT installed on Watch") }
+            }
+        }
+        catch
+        {
+            lines.append(error.localizedDescription)
+        }
+
+        let summary = lines.joined(separator: "\n")
+        Logger.sideload.notice("Watch install: \(summary, privacy: .public)")
+    }
+
+    // MARK: - Pairing
+
+    static func preparePairing(watchUDID: String, client: OnDeviceClient) async throws
+    {
+        let query = self.pairingQuery(watchUDID: watchUDID)
+        SecItemDelete(query as CFDictionary)
+
+        let data: Data = try await client.performWithTunnel { adapter, handshake in
+            let hostID = UUID().uuidString
+            let systemBUID = UUID().uuidString
+            var pairing: OpaquePointer?
+            let ffiError = watchUDID.withCString { watch in
+                hostID.withCString { host in
+                    systemBUID.withCString { system in
+                        fairway_watch_prepare_pairing(adapter, handshake, watch, host, system, &pairing)
+                    }
+                }
+            }
+            defer { if let pairing { idevice_pairing_file_free(pairing) } }
+            try self.check(ffiError, "Pairing with Watch")
+            guard let pairing else { throw self.error("Pairing with Watch: no response") }
+
+            var bytes: UnsafeMutablePointer<UInt8>?
+            var size: UInt = 0
+            let serializeError = idevice_pairing_file_serialize(pairing, &bytes, &size)
+            defer { if let bytes { idevice_data_free(bytes, size) } }
+            try self.check(serializeError, "Saving Watch pairing")
+            guard let bytes, size > 0 else { throw self.error("Saving Watch pairing: empty") }
+            return Data(bytes: bytes, count: Int(size))
+        }
+
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw self.error("Saving Watch pairing: keychain") }
+    }
+
+    private static func savedPairing(watchUDID: String) -> Data?
+    {
+        var query = self.pairingQuery(watchUDID: watchUDID)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
+        return item as? Data
+    }
+
+    private static func pairingQuery(watchUDID: String) -> [String: Any]
+    {
+        let phone = UserDefaults.shared.deviceID?.lowercased() ?? "iphone"
+        return [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: self.keychainService,
+            kSecAttrAccount as String: phone + ":" + watchUDID,
+        ]
+    }
+
+    // MARK: - Transfer
+
+    private static func install(appURL: URL, watchUDID: String, client: OnDeviceClient) async throws
+    {
+        guard let data = self.savedPairing(watchUDID: watchUDID) else { throw self.error("No saved Watch pairing") }
+
+        try await client.performWithTunnel { adapter, handshake in
+            var pairing: OpaquePointer?
+            let parseError = data.withUnsafeBytes { buffer in
+                idevice_pairing_file_from_bytes(buffer.bindMemory(to: UInt8.self).baseAddress, UInt(data.count), &pairing)
+            }
+            defer { if let pairing { idevice_pairing_file_free(pairing) } }
+            try self.check(parseError, "Reading Watch pairing")
+            guard let pairing else { throw self.error("Reading Watch pairing: empty") }
+
+            let ffiError = watchUDID.withCString { watch in
+                appURL.path.withCString { path in
+                    fairway_watch_install(adapter, handshake, watch, pairing, path)
+                }
+            }
+            try self.check(ffiError, "Transfer to Watch")
+        }
+    }
+
+    // MARK: - Errors
+
+    private static func check(_ ffiError: UnsafeMutablePointer<IdeviceFfiError>?, _ step: String) throws
+    {
+        guard let ffiError else { return }
+        defer { idevice_error_free(ffiError) }
+        let message = ffiError.pointee.message.map { String(cString: $0) } ?? "code \(ffiError.pointee.code)"
+        throw self.error("\(step): \(message)")
+    }
+
+    private static func error(_ message: String) -> NSError
+    {
+        NSError(domain: "WatchInstall", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }

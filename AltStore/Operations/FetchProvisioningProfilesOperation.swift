@@ -247,7 +247,7 @@ extension FetchProvisioningProfilesOperation
                                 case .success(let appID):
                                     
                                     // Fetch Provisioning Profile
-                                    self.fetchProvisioningProfile(for: appID, team: team, session: session) { (result) in
+                                    self.fetchProvisioningProfile(for: appID, deviceType: app.isWatchOSApplication ? .applewatch : .iphone, team: team, session: session) { (result) in
                                         do
                                         {
                                             let profile = try result.get()
@@ -525,11 +525,11 @@ extension FetchProvisioningProfilesOperation
         }
     }
     
-    func fetchProvisioningProfile(for appID: ALTAppID, team: ALTTeam, session: ALTAppleAPISession, completionHandler: @escaping (Result<ALTProvisioningProfile, Error>) -> Void)
+    func fetchProvisioningProfile(for appID: ALTAppID, deviceType: ALTDeviceType = .iphone, team: ALTTeam, session: ALTAppleAPISession, completionHandler: @escaping (Result<ALTProvisioningProfile, Error>) -> Void)
     {
-        // Apple's iOS App Development profile type covers both iOS and watchOS.
-        // Watch devices must already be registered with this team (e.g. using Xcode).
-        ALTAppleAPI.shared.fetchProvisioningProfile(for: appID, deviceType: .iphone, team: team, session: session) { (profile, error) in
+        // Watch bundles request their profile with DTDK_Platform=watchos (as Fairway does; verified on real hardware).
+        // The Watch itself is registered in AuthenticationOperation.registerPairedWatches.
+        ALTAppleAPI.shared.fetchProvisioningProfile(for: appID, deviceType: deviceType, team: team, session: session) { (profile, error) in
             switch Result(profile, error)
             {
             case .failure(let error): completionHandler(.failure(error))
@@ -548,7 +548,7 @@ extension FetchProvisioningProfilesOperation
                         Logger.sideload.notice("Generating new free provisioning profile for App ID \(appID.bundleIdentifier, privacy: .public).")
                         
                         // Fetch new provisioning profile
-                        ALTAppleAPI.shared.fetchProvisioningProfile(for: appID, deviceType: .iphone, team: team, session: session) { (profile, error) in
+                        ALTAppleAPI.shared.fetchProvisioningProfile(for: appID, deviceType: deviceType, team: team, session: session) { (profile, error) in
                             completionHandler(Result(profile, error))
                         }
                     }

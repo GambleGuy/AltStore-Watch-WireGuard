@@ -230,6 +230,9 @@ private extension InstallAppOperation
         {
             let client = try AppManager.shared.makeOnDeviceClient()
             try await client.installApp(ipaURL: fileURL, bundleIdentifier: bundleIdentifier, progress: self.progress)
+
+            // Transfer an embedded watch app to the paired Apple Watch (never fatal, result is logged).
+            await WatchInstaller.installEmbeddedWatchApps(of: resignedApp, ipaURL: fileURL, client: client)
         }
         catch
         {
