@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GambleGuy <62915420+GambleGuy@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 11:47:58 +0000
+Subject: [PATCH] Build as rlib and re-initiate the handshake after a restart
+
+---
+ Cargo.toml |  2 +-
+ src/lib.rs | 17 +++++++++++++++--
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 1520095..e7b74c0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -24,4 +24,4 @@ rand = { version = "*" }
+ cbindgen = "0.20.0"
+ 
+ [lib]
+-crate-type = ["staticlib"]
+\ No newline at end of file
++crate-type = ["rlib"]
+\ No newline at end of file
+diff --git a/src/lib.rs b/src/lib.rs
+index 753ffee..969d6ca 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -99,6 +99,7 @@ pub fn start_loopback(bind_addr: SocketAddrV4) -> Sender<()> {
+         }
+ 
+         let mut ready = false;
++        let mut last_init: Option<std::time::Instant> = None;
+         loop {
+             // Attempt to read from the UDP socket
+             match socket.set_read_timeout(Some(std::time::Duration::from_millis(5))) {
+@@ -139,8 +140,20 @@ pub fn start_loopback(bind_addr: SocketAddrV4) -> Sender<()> {
+                                 println!("Ready!!");
+                             }
+                         }
+-                        boringtun::noise::TunnResult::Err(_) => {
+-                            // don't care
++                        boringtun::noise::TunnResult::Err(e) => {
++                            // After a restart em_proxy no longer knows the WireGuard session and the WireGuard app only
++                            // notices after ~15 s. Initiate the handshake ourselves instead (at most once per second).
++                            if matches!(e, boringtun::noise::errors::WireGuardError::NoCurrentSession)
++                                && last_init.map_or(true, |t| t.elapsed() > std::time::Duration::from_secs(1))
++                            {
++                                let mut hs = [0_u8; 256];
++                                if let boringtun::noise::TunnResult::WriteToNetwork(packet) =
++                                    tun.format_handshake_initiation(&mut hs, true)
++                                {
++                                    let _ = socket.send_to(packet, endpoint);
++                                    last_init = Some(std::time::Instant::now());
++                                }
++                            }
+                         }
+                         boringtun::noise::TunnResult::WriteToNetwork(b) => {
+                             socket.send_to(b, endpoint).unwrap();

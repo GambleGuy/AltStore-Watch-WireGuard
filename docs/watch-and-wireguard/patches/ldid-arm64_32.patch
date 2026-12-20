@@ -1,0 +1,33 @@
+diff --git a/ldid.cpp b/ldid.cpp
+index 89018aa..43466e8 100644
+--- a/ldid.cpp
++++ b/ldid.cpp
+@@ -209,6 +209,7 @@ Scope<Function_> _scope(const Function_ &function) {
+ #define CPU_TYPE_I386 CPU_TYPE_X86
+ 
+ #define CPU_TYPE_ARM64     (CPU_ARCH_ABI64 | CPU_TYPE_ARM)
++#define CPU_TYPE_ARM64_32  (uint32_t(0x02000000) | CPU_TYPE_ARM) // Apple Watch (watchOS)
+ #define CPU_TYPE_POWERPC64 (CPU_ARCH_ABI64 | CPU_TYPE_POWERPC)
+ #define CPU_TYPE_X86_64    (CPU_ARCH_ABI64 | CPU_TYPE_X86)
+ 
+@@ -1480,6 +1481,7 @@ static void Allocate(const void *idata, size_t isize, std::streambuf &output, co
+                 break;
+             case CPU_TYPE_ARM:
+             case CPU_TYPE_ARM64:
++            case CPU_TYPE_ARM64_32:
+                 align = 0xe;
+                 break;
+             default:
+@@ -1507,6 +1509,12 @@ static void Allocate(const void *idata, size_t isize, std::streambuf &output, co
+             case CPU_TYPE_ARM64:
+                 arch = "arm64";
+                 break;
++            case CPU_TYPE_ARM64_32: // otherwise arch stays NULL -> std::string(nullptr) -> crash in Allocate
++                arch = "arm64_32";
++                break;
++            default:
++                arch = "unknown";
++                break;
+         }
+ 
+         offset = Align(offset, 1 << align);

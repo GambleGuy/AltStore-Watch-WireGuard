@@ -1,0 +1,9 @@
+boringtun 0.4.0 (crates.io), dependency of em_proxy.
+Its Cargo.toml also builds a "dylib", which fails with panic = "abort" in idevice's
+release profile. Copy the crate to idevice/vendor/boringtun and change one line:
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -23 +23 @@
+-crate-type = ["lib", "staticlib", "dylib"]
++crate-type = ["lib"]

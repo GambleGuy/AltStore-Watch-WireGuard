@@ -1,0 +1,63 @@
+diff --git a/AltSign/Apple API/ALTAppleAPI.m b/AltSign/Apple API/ALTAppleAPI.m
+index 3495fbf..ac3162e 100644
+--- a/AltSign/Apple API/ALTAppleAPI.m	
++++ b/AltSign/Apple API/ALTAppleAPI.m	
+@@ -167,6 +167,10 @@ NS_ASSUME_NONNULL_END
+             parameters[@"subPlatform"] = @"tvOS";
+             break;
+             
++        case ALTDeviceTypeAppleWatch: // same as Fairway
++            parameters[@"DTDK_Platform"] = @"watchos";
++            break;
++            
+         default: break;
+     }
+     
+@@ -762,6 +766,10 @@ NS_ASSUME_NONNULL_END
+             parameters[@"subPlatform"] = @"tvOS";
+             break;
+             
++        case ALTDeviceTypeAppleWatch: // same as Fairway
++            parameters[@"DTDK_Platform"] = @"watchos";
++            break;
++            
+         default: break;
+     }
+     
+diff --git a/AltSign/Model/Apple API/ALTDevice.h b/AltSign/Model/Apple API/ALTDevice.h
+index 477c5ee..d4bb7e6 100644
+--- a/AltSign/Model/Apple API/ALTDevice.h	
++++ b/AltSign/Model/Apple API/ALTDevice.h	
+@@ -18,6 +18,7 @@ typedef NS_OPTIONS(NSInteger, ALTDeviceType)
+     ALTDeviceTypeiPhone NS_SWIFT_NAME(iphone) = 1 << 1,
+     ALTDeviceTypeiPad NS_SWIFT_NAME(ipad) = 1 << 2,
+     ALTDeviceTypeAppleTV NS_SWIFT_NAME(appletv) = 1 << 3,
++    ALTDeviceTypeAppleWatch NS_SWIFT_NAME(applewatch) = 1 << 4, // deliberately not part of ALTDeviceTypeAll
+     
+     ALTDeviceTypeNone = 0,
+     ALTDeviceTypeAll = (ALTDeviceTypeiPhone | ALTDeviceTypeiPad | ALTDeviceTypeAppleTV),
+diff --git a/AltSign/Model/Apple API/ALTDevice.m b/AltSign/Model/Apple API/ALTDevice.m
+index e78d2bb..4006f84 100644
+--- a/AltSign/Model/Apple API/ALTDevice.m	
++++ b/AltSign/Model/Apple API/ALTDevice.m	
+@@ -51,6 +51,9 @@ NSString *_Nullable ALTOperatingSystemNameForDeviceType(ALTDeviceType deviceType
+         case ALTDeviceTypeAppleTV:
+             return @"tvOS";
+             
++        case ALTDeviceTypeAppleWatch:
++            return @"watchOS";
++            
+         case ALTDeviceTypeNone:
+         case ALTDeviceTypeAll:
+         default:
+@@ -102,6 +105,10 @@ NSString *_Nullable ALTOperatingSystemNameForDeviceType(ALTDeviceType deviceType
+     {
+         deviceType = ALTDeviceTypeAppleTV;
+     }
++    else if ([deviceClass.lowercaseString isEqualToString:@"watch"])
++    {
++        deviceType = ALTDeviceTypeAppleWatch;
++    }
+     
+     self = [self initWithName:name identifier:identifier type:deviceType];
+     return self;
