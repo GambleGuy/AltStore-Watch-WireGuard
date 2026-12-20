@@ -78,6 +78,7 @@ extension SettingsViewController
     {
         case server
         case preferRemote
+        case wireGuardProfile // Built in code (not in the storyboard), see makeWireGuardProfileCell().
     }
 }
 
@@ -366,7 +367,7 @@ private extension SettingsViewController
             else
             {
                 settingsHeaderFooterView.secondaryLabel.text = self.isRemoteAltServerConfigured
-                    ? NSLocalizedString("When enabled, AltStore will sideload apps using a remote AltServer instead of a computer.", comment: "")
+                    ? NSLocalizedString("When enabled, AltStore will sideload apps using a remote AltServer instead of a computer.", comment: "") + "\n\n" + NSLocalizedString("Instead of LocalDevVPN you can use WireGuard: share the WireGuard profile, open it with the WireGuard app, then turn the tunnel on and leave it on.", comment: "")
                     : NSLocalizedString("Set up Remote AltServer to sideload apps without a computer.", comment: "")
             }
             
@@ -875,6 +876,11 @@ extension SettingsViewController
     
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell
     {
+        if self.isWireGuardProfileRow(indexPath)
+        {
+            return self.makeWireGuardProfileCell()
+        }
+
         let cell = super.tableView(tableView, cellForRowAt: indexPath)
         
         let section = Section.allCases[indexPath.section]
@@ -890,7 +896,10 @@ extension SettingsViewController
                 // The server row is the only row in the section until Remote AltServer is configured.
                 cell.style = self.isRemoteAltServerConfigured ? .top : .single
                 
-            case .preferRemote: break
+            case .preferRemote:
+                (cell as? InsetGroupTableViewCell)?.style = .middle
+                
+            case .wireGuardProfile: break
             }
             
         default: break
@@ -899,8 +908,20 @@ extension SettingsViewController
         return cell
     }
     
+    override func tableView(_ tableView: UITableView, indentationLevelForRowAt indexPath: IndexPath) -> Int
+    {
+        if self.isWireGuardProfileRow(indexPath) { return 0 }
+        return super.tableView(tableView, indentationLevelForRowAt: indexPath)
+    }
+
     override func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat
     {
+        if self.isWireGuardProfileRow(indexPath)
+        {
+            // Same height as "Prefer Remote AltServer".
+            return super.tableView(tableView, heightForRowAt: IndexPath(row: RemoteAltServerRow.preferRemote.rawValue, section: indexPath.section))
+        }
+
         let section = Section.allCases[indexPath.section]
         switch section
         {
@@ -1025,6 +1046,9 @@ extension SettingsViewController
                 }
                 
             case .preferRemote: break
+                
+            case .wireGuardProfile:
+                self.shareWireGuardProfile(from: tableView.cellForRow(at: indexPath))
             }
             
         case .techyThings:
@@ -1133,5 +1157,50 @@ extension SettingsViewController: INUIAddVoiceShortcutViewControllerDelegate
         }
         
         controller.dismiss(animated: true, completion: nil)
+    }
+}
+
+// MARK: - WireGuard profile
+
+private extension SettingsViewController
+{
+    func isWireGuardProfileRow(_ indexPath: IndexPath) -> Bool
+    {
+        return Section.allCases[indexPath.section] == .remoteAltServer
+            && self.isRemoteAltServerConfigured
+            && indexPath.row == RemoteAltServerRow.wireGuardProfile.rawValue
+    }
+
+    func makeWireGuardProfileCell() -> UITableViewCell
+    {
+        let cell = InsetGroupTableViewCell(style: .default, reuseIdentifier: nil)
+        // Without this iOS draws the default background (a dark full-width strip).
+        cell.backgroundConfiguration = .clear()
+        cell.backgroundColor = .clear
+        cell.contentView.backgroundColor = .clear
+        cell.awakeFromNib() // sets up the inset card and separator like storyboard cells
+        cell.isSelectable = true
+        cell.style = .bottom
+
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.text = NSLocalizedString("Share WireGuard Profile…", comment: "")
+        label.font = self.remoteAltServerLabel.font ?? UIFont.boldSystemFont(ofSize: 17)
+        label.textColor = self.remoteAltServerLabel.textColor ?? .white
+        cell.contentView.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor, constant: 30),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: cell.contentView.trailingAnchor, constant: -30),
+            label.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor)
+        ])
+        return cell
+    }
+
+    func shareWireGuardProfile(from cell: UITableViewCell?)
+    {
+        guard let url = try? WireGuardProxy.profileFileURL() else { return }
+        let activityViewController = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        activityViewController.popoverPresentationController?.sourceView = cell ?? self.view
+        self.present(activityViewController, animated: true)
     }
 }

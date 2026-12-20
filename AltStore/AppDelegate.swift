@@ -98,6 +98,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         }
         
         UserDefaults.standard.preferredServerID = Bundle.main.object(forInfoDictionaryKey: Bundle.Info.serverID) as? String
+        WireGuardProxy.ensureRunning() // Start em_proxy early so a WireGuard tunnel is ready right away.
         
         #if !NOTARIZED
         // Installed with AltServer, so cache UDID from Info.plist.

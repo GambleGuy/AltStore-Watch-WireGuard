@@ -54,7 +54,7 @@ struct RemoteAltServerView: View
                     }
                 }
             } footer: {
-                Text(isConnected ? "The remote AltServer is ready to sideload apps." : "Turn on Wi-Fi and LocalDevVPN to connect.")
+                Text(isConnected ? "The remote AltServer is ready to sideload apps." : "Turn on Wi-Fi and LocalDevVPN (or WireGuard) to connect.")
             }
             .listSectionSpacing(10) // Visually differentiates sections of different types.
             

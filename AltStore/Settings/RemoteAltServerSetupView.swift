@@ -294,6 +294,9 @@ private extension RemoteAltServerSetupView
         @State
         private var isVPNConnected: Bool
         
+        @State
+        private var isWireGuard = WireGuardProxy.isTunnelActive()
+        
         @Environment(\.openURL)
         private var openURL
         
@@ -304,11 +307,24 @@ private extension RemoteAltServerSetupView
         }
         
         var body: some View {
-            StepPage(title: "Install LocalDevVPN", subtitle: "Remote AltServer requires LocalDevVPN to sideload apps.") {
-                Image("LocalDevVPN")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxHeight: 330)
+            StepPage(title: isWireGuard ? "WireGuard" : "Install LocalDevVPN",
+                     subtitle: isWireGuard ? "Connected through the WireGuard tunnel. LocalDevVPN is not needed." : "Remote AltServer requires LocalDevVPN (or WireGuard) to sideload apps.") {
+                if isWireGuard
+                {
+                    // A system symbol, not the WireGuard logo (that would need permission from the trademark owner).
+                    Image(systemName: "lock.shield")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxHeight: 160)
+                        .foregroundStyle(.tint)
+                }
+                else
+                {
+                    Image("LocalDevVPN")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxHeight: 330)
+                }
             } accessory: {
                 if isVPNConnected
                 {
@@ -338,14 +354,17 @@ private extension RemoteAltServerSetupView
                 }
             }
             .animation(.default, value: isVPNConnected)
+            .animation(.default, value: isWireGuard)
             .task {
                 isVPNConnected = await OnDeviceClient.isReachable()
+                isWireGuard = WireGuardProxy.isTunnelActive()
                 
                 // Check VPN status whenever the user comes back to the app.
                 // didBecomeActive rather than willEnterForeground because it also fires when Control Center is dismissed.
                 for await _ in NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification)
                 {
                     isVPNConnected = await OnDeviceClient.isReachable()
+                    isWireGuard = WireGuardProxy.isTunnelActive()
                 }
             }
         }
@@ -388,7 +407,7 @@ private extension RemoteAltServerSetupView
                         Text("VPN")
                             .font(.headline)
                         
-                        Text("Connect to LocalDevVPN while sideloading apps.")
+                        Text(WireGuardProxy.isTunnelActive() ? "Keep the WireGuard tunnel on while sideloading apps." : "Connect to LocalDevVPN (or WireGuard) while sideloading apps.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }

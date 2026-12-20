@@ -16,7 +16,7 @@ import AltSign
 /// Installs apps and manages provisioning profiles on this device itself, over the loopback VPN. Each operation opens and closes its own tunnel.
 final class OnDeviceClient: Sendable
 {
-    private static let tunnelHost = "10.7.0.1" // The address LocalDevVPN assigns to this device (must match the VPN's configured address).
+    private static let tunnelHost = "10.7.0.1" // The address LocalDevVPN (or WireGuard + em_proxy) assigns to this device (must match the VPN's configured address).
     private static let tunnelPort: UInt16 = 49152 // The fixed port iOS's pairing service listens on.
     
     private static let tunnelAddress: sockaddr_in = {
@@ -196,6 +196,22 @@ final class OnDeviceClient: Sendable
     // Can block while waiting for a response, so it's async to keep callers off the main thread.
     @concurrent
     static func isReachable() async -> Bool
+    {
+        // WireGuard as an alternative to LocalDevVPN: em_proxy runs inside AltStore and reflects the packets the
+        // WireGuard app sends to 127.0.0.1:51820 back to this device (same approach as SideStore).
+        // With LocalDevVPN em_proxy is simply unused. If iOS suspended it in the background, restart it once and retry.
+        WireGuardProxy.ensureRunning()
+        if await probe() { return true }
+        guard WireGuardProxy.restart() else { return false }
+        for _ in 0..<6
+        {
+            if await probe() { return true }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+        }
+        return false
+    }
+
+    private static func probe() async -> Bool
     {
         // Give up if the device hasn't responded in a second. Normally connects in a few ms.
         let tcpOptions = NWProtocolTCP.Options()
@@ -477,7 +493,7 @@ struct OnDeviceError: ALTLocalizedError
         switch self.code
         {
         case .invalidPairingFile, .pairingNotTrusted: return String(localized: "Reset remote AltServer in AltStore’s settings, then set it up again.")
-        case .connectionFailed: return String(localized: "Make sure Wi-Fi and LocalDevVPN are both connected, then try again.")
+        case .connectionFailed: return String(localized: "Make sure Wi-Fi and LocalDevVPN (or WireGuard) are both connected, then try again.")
         case .serviceFailed: return String(localized: "Try again. If the problem continues, try restarting your device.")
         }
     }
@@ -655,5 +671,102 @@ enum WatchInstaller
     private static func error(_ message: String) -> NSError
     {
         NSError(domain: "WatchInstall", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
+
+// MARK: - WireGuard (em_proxy)
+
+// em_proxy (https://github.com/jkcoxson/em_proxy, AGPL-3.0, same as SideStore) is linked into the IDevice
+// framework (re-exported from idevice-ffi), so there is no second Rust static library with duplicate std symbols.
+// Its C functions are not in idevice.h, hence @_silgen_name.
+
+@_silgen_name("start_emotional_damage") private func em_proxy_start(_ bindAddress: UnsafePointer<CChar>) -> Int32
+@_silgen_name("stop_emotional_damage") private func em_proxy_stop()
+
+enum WireGuardProxy
+{
+    static let bindAddress = "127.0.0.1:51820"
+
+    /// Same profile as SideStore.conf: the keys are built into em_proxy. The user imports it into the WireGuard app.
+    static let profile = """
+    [Interface]
+    PrivateKey = AIIeeUDvk3NeAFJ9BWCQvPJize/9WZibMnGJ/0rt5k4=
+    Address = 10.7.0.10/24
+
+    [Peer]
+    PublicKey = kHDoekeYhBvfW9a9UQ+UCmpbG423eejTjcjW+DT+JF0=
+    AllowedIPs = 10.7.0.1/32
+    Endpoint = 127.0.0.1:51820
+    PersistentKeepalive = 25
+
+    """
+
+    private final class State: @unchecked Sendable
+    {
+        let lock = NSLock()
+        var started = false
+        var startedAt = Date.distantPast
+    }
+    private static let state = State()
+
+    static func ensureRunning()
+    {
+        state.lock.lock(); defer { state.lock.unlock() }
+        guard !state.started else { return }
+        let result = bindAddress.withCString { em_proxy_start($0) }
+        state.started = (result == 0)
+        if result == 0 { state.startedAt = Date() }
+        Logger.sideload.notice("em_proxy start: \(result)")
+    }
+
+    /// Restarts em_proxy. Returns false if it never ran (then a restart won't help either).
+    @discardableResult
+    static func restart() -> Bool
+    {
+        state.lock.lock()
+        // Just started: WireGuard needs a few seconds for the handshake, don't interrupt it.
+        guard Date().timeIntervalSince(state.startedAt) > 20 else { state.lock.unlock(); return false }
+        let wasStarted = state.started
+        if wasStarted { em_proxy_stop() }
+        state.started = false
+        state.lock.unlock()
+        guard wasStarted else { return false }
+        Thread.sleep(forTimeInterval: 0.3)
+        ensureRunning()
+        Thread.sleep(forTimeInterval: 0.3)
+        return true
+    }
+
+    /// true if a network interface has the address from the WireGuard profile (WireGuard tunnel is on).
+    /// LocalDevVPN uses a different address.
+    static func isTunnelActive() -> Bool
+    {
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0, let first else { return false }
+        defer { freeifaddrs(first) }
+        var pointer: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = pointer
+        {
+            if let address = current.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET)
+            {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0,
+                   String(cString: host) == "10.7.0.10"
+                {
+                    return true
+                }
+            }
+            pointer = current.pointee.ifa_next
+        }
+        return false
+    }
+
+    /// The profile as a file to share (WireGuard app → "Create from file or archive").
+    static func profileFileURL() throws -> URL
+    {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("AltStore.conf")
+        try profile.write(to: url, atomically: true, encoding: .utf8)
+        return url
     }
 }
